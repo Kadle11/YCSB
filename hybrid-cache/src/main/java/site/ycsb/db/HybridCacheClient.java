@@ -58,10 +58,18 @@ public class HybridCacheClient extends DB {
       String cachedJson = jedis.get(key);
       if (cachedJson != null) {
         Map<String, String> values = OBJECT_MAPPER.readValue(cachedJson, Map.class);
-        for (String field : fields) {
-          String val = values.get(field);
-          if (val != null) {
-            result.put(field, new StringByteIterator(val));
+
+        if (fields == null || fields.isEmpty()) {
+          // If no fields specified, return all cached fields
+          for (Map.Entry<String, String> entry : values.entrySet()) {
+            result.put(entry.getKey(), new StringByteIterator(entry.getValue()));
+          }
+        } else {        
+          for (String field : fields) {
+            String val = values.get(field);
+            if (val != null) {
+              result.put(field, new StringByteIterator(val));
+            }
           }
         }
         return Status.OK;
@@ -73,10 +81,21 @@ public class HybridCacheClient extends DB {
         return Status.NOT_FOUND;
       }
 
-      for (String field : fields) {
-        Object val = doc.get(field);
-        if (val != null) {
-          result.put(field, new StringByteIterator(val.toString()));
+      if (fields == null || fields.isEmpty()) {
+        // If no fields specified, return all fields
+        for (String field : doc.keySet()) {
+          Object val = doc.get(field);
+          if (val != null) {
+            result.put(field, new StringByteIterator(val.toString()));
+          }
+        }
+      } else {
+        // Return only specified fields
+        for (String field : fields) {
+          Object val = doc.get(field);
+          if (val != null) {
+            result.put(field, new StringByteIterator(val.toString()));
+          }
         }
       }
 
@@ -90,7 +109,7 @@ public class HybridCacheClient extends DB {
       return Status.ERROR;
     }
   }
-  
+
   @Override
   public Status insert(String table, String key, Map<String, ByteIterator> values) {
     try {
