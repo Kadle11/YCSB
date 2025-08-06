@@ -2,8 +2,7 @@ package site.ycsb.db.hybrid;
 
 import site.ycsb.*;
 import redis.clients.jedis.Jedis;
-import redis.clients.jedis.JedisPool;
-import redis.clients.jedis.JedisPoolConfig;
+import redis.clients.jedis.JedisCommands;
 import com.mongodb.client.*;
 import org.bson.Document;
 
@@ -11,6 +10,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.Vector;
 import java.util.HashMap;
+import java.util.Iterator;
+import java.util.List;
+import java.io.Closeable;
+import java.io.IOException;
+
 // import java.util.concurrent.TimeUnit;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -20,10 +24,22 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  */
 public class HybridCacheClient extends DB {
 
-  private JedisPool jedisPool;
+  private JedisCommands jedis;
   private MongoClient mongoClient;
   private MongoCollection<Document> collection;
   private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+  public static final String INDEX_KEY = "_indices";
+
+
+  /*
+   * Calculate a hash for a key to store it in an index. The actual return value
+   * of this function is not interesting -- it primarily needs to be fast and
+   * scattered along the whole space of doubles. In a real world scenario one
+   * would probably use the ASCII values of the keys.
+   */
+  private double hash(String key) {
+    return key.hashCode();
+  }
 
   @Override
   public Status scan(String table, String startkey, int recordcount, Set<String> fields,
@@ -38,7 +54,9 @@ public class HybridCacheClient extends DB {
       // Connect to Redis
       String redisHost = getProperties().getProperty("redis.host", "127.0.0.1");
       int redisPort = Integer.parseInt(getProperties().getProperty("redis.port", "6379"));
-      jedisPool = new JedisPool(new JedisPoolConfig(), redisHost, redisPort);
+      jedis = new Jedis(redisHost, redisPort);
+
+      ((Jedis) jedis).connect();
 
       // Connect to MongoDB
       mongoClient = MongoClients.create(getProperties().getProperty("mongodb.uri", "mongodb://localhost:27017"));
@@ -53,75 +71,84 @@ public class HybridCacheClient extends DB {
 
   @Override
   public Status read(String table, String key, Set<String> fields, Map<String, ByteIterator> result) {
-    try (Jedis jedis = jedisPool.getResource()) {
-      // Try Redis cache
-      String cachedJson = jedis.get(key);
-      if (cachedJson != null) {
-        Map<String, String> values = OBJECT_MAPPER.readValue(cachedJson, Map.class);
+    
+    // Check Redis cache first
+    if (fields == null) {
+      StringByteIterator.putAllAsByteIterators(result, jedis.hgetAll(key));
+    } else {
+      String[] fieldArray =
+          (String[]) fields.toArray(new String[fields.size()]);
+      List<String> values = jedis.hmget(key, fieldArray);
 
-        if (fields == null || fields.isEmpty()) {
-          // If no fields specified, return all cached fields
-          for (Map.Entry<String, String> entry : values.entrySet()) {
-            result.put(entry.getKey(), new StringByteIterator(entry.getValue()));
-          }
-        } else {        
-          for (String field : fields) {
-            String val = values.get(field);
-            if (val != null) {
-              result.put(field, new StringByteIterator(val));
-            }
-          }
-        }
-        return Status.OK;
+      Iterator<String> fieldIterator = fields.iterator();
+      Iterator<String> valueIterator = values.iterator();
+
+      while (fieldIterator.hasNext() && valueIterator.hasNext()) {
+        result.put(fieldIterator.next(),
+            new StringByteIterator(valueIterator.next()));
       }
+      assert !fieldIterator.hasNext() && !valueIterator.hasNext();
+    }
 
-      // Cache miss: query MongoDB
-      Document doc = collection.find(new Document("_id", key)).first();
-      if (doc == null) {
-        return Status.NOT_FOUND;
-      }
-
-      if (fields == null || fields.isEmpty()) {
-        // If no fields specified, return all fields
-        for (String field : doc.keySet()) {
-          Object val = doc.get(field);
-          if (val != null) {
-            result.put(field, new StringByteIterator(val.toString()));
-          }
-        }
-      } else {
-        // Return only specified fields
-        for (String field : fields) {
-          Object val = doc.get(field);
-          if (val != null) {
-            result.put(field, new StringByteIterator(val.toString()));
-          }
-        }
-      }
-
-      // Cache result in Redis with TTL 60s
-      jedis.setex(key, 60, doc.toJson());
-
+    if (!result.isEmpty()) {
       return Status.OK;
+    }
+   
+    // Cache miss: query MongoDB
+    Document doc = collection.find(new Document("_id", key)).first();
+    if (doc == null) {
+      return Status.NOT_FOUND;
+    }
+    
+    Map<String, ByteIterator> mongoResult = new HashMap<>();
+    if (fields == null) {
+      // If no fields specified, return all fields
+      for (String field : doc.keySet()) {
+        Object val = doc.get(field);
+        if (val != null) {
+          StringByteIterator v2s = new StringByteIterator(val.toString());
+          mongoResult.put(field, v2s);
+          result.put(field, v2s);
+        }
+      }
+    } else {
+      // Return only specified fields
+      for (String field : fields) {
+        Object val = doc.get(field);
+        if (val != null) {
+          StringByteIterator v2s = new StringByteIterator(val.toString());
+          mongoResult.put(field, v2s);
+          result.put(field, v2s);
+        }
+      }
+    }
 
-    } catch (Exception e) {
-      e.printStackTrace();
+    // Store in Redis cache
+    if(jedis.hmset(key, StringByteIterator.getStringMap(mongoResult)).equals("OK")) {
+      jedis.zadd(INDEX_KEY, hash(key), key);
+    } else {
       return Status.ERROR;
     }
+
+    return Status.OK;   
   }
 
   @Override
   public Status insert(String table, String key, Map<String, ByteIterator> values) {
     try {
       Document doc = new Document("_id", key);
+
       for (Map.Entry<String, ByteIterator> entry : values.entrySet()) {
-        doc.append(entry.getKey(), entry.getValue().toString());
+        doc.put(entry.getKey(), entry.getValue().toString());
       }
+
       collection.insertOne(doc);
 
-      // Also set in Redis cache
-      try (Jedis jedis = jedisPool.getResource()) {
-        jedis.setex(key, 60, doc.toJson());
+      // Store in Redis cache
+      if (jedis.hmset(key, StringByteIterator.getStringMap(values)).equals("OK")) {
+        jedis.zadd(INDEX_KEY, hash(key), key);
+      } else {
+        return Status.ERROR;
       }
 
       return Status.OK;
@@ -136,16 +163,18 @@ public class HybridCacheClient extends DB {
     try {
       Document updates = new Document();
       for (Map.Entry<String, ByteIterator> entry : values.entrySet()) {
-        updates.append(entry.getKey(), entry.getValue().toString());
+        updates.put(entry.getKey(), entry.getValue().toString());
       }
+
       collection.updateOne(new Document("_id", key), new Document("$set", updates));
 
-      // Invalidate cache
-      try (Jedis jedis = jedisPool.getResource()) {
-        jedis.del(key);
+      // Update in Redis cache
+      if (!jedis.hmset(key, StringByteIterator.getStringMap(values)).equals("OK")) {
+        return Status.ERROR;
       }
 
       return Status.OK;
+
     } catch (Exception e) {
       e.printStackTrace();
       return Status.ERROR;
@@ -156,9 +185,12 @@ public class HybridCacheClient extends DB {
   public Status delete(String table, String key) {
     try {
       collection.deleteOne(new Document("_id", key));
-      try (Jedis jedis = jedisPool.getResource()) {
-        jedis.del(key);
+
+      // Remove from Redis cache
+      if (jedis.del(key) == 0 && jedis.zrem(INDEX_KEY, key) == 0) {
+        return Status.ERROR;
       }
+
       return Status.OK;
     } catch (Exception e) {
       e.printStackTrace();
@@ -168,9 +200,12 @@ public class HybridCacheClient extends DB {
 
   @Override
   public void cleanup() throws DBException {
-    if (jedisPool != null) {
-      jedisPool.close();
+    try {
+      ((Closeable) jedis).close();
+    } catch (IOException e) {
+      throw new DBException("Closing connection failed.");
     }
+    
     if (mongoClient != null) {
       mongoClient.close();
     }
